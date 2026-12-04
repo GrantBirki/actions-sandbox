@@ -1,0 +1,83 @@
+name: Branch Deploy repository checks
+run-name: Origin check / ${{ github.event.issue.number }} / ${{ github.event.comment.id }}
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+cache-mode: none
+
+jobs:
+  check:
+    if: >-
+      github.repository == 'GrantBirki/actions-sandbox' && github.run_attempt == '1' &&
+      github.event.issue.pull_request && github.actor == 'GrantBirki' &&
+      github.event.comment.user.login == 'GrantBirki' && github.event.comment.author_association == 'OWNER' &&
+      ((contains(fromJSON('[318,319]'), github.event.issue.number) &&
+        contains(fromJSON('[".bd98-check",".bd98-check d91cfe15cbd2e135b06951ac5d5086cff6c70f50"]'), github.event.comment.body)) ||
+       (github.event.issue.number == 319 &&
+        contains(fromJSON('[".bd98-check main",".bd98-allow"]'), github.event.comment.body)))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      pull-requests: write
+      deployments: read
+      checks: read
+      statuses: read
+
+    steps:
+      - name: Check repository selection
+        id: command
+        continue-on-error: ${{ github.event.issue.number == 319 && github.event.comment.body != '.bd98-check main' }}
+        uses: GrantBirki/branch-deploy@40fb5a8604440cbe50893d0f85f9a2cc0746dfc9
+        with:
+          noop_trigger: ${{ github.event.comment.body == '.bd98-allow' && '.bd98-allow' || '.bd98-check' }}
+          allow_forks: ${{ github.event.comment.body == '.bd98-allow' }}
+          allow_sha_deployments: ${{ github.event.comment.body == '.bd98-check d91cfe15cbd2e135b06951ac5d5086cff6c70f50' }}
+          environment: bd98-origin
+          environment_targets: bd98-origin
+          checks: test1
+          update_branch: disabled
+          sticky_locks: 'false'
+          deploy_message_path: ''
+
+      - name: Verify the result without running PR code
+        if: always()
+        env:
+          PR: ${{ github.event.issue.number }}
+          CMD: ${{ github.event.comment.body }}
+          MARKER: 7cfe131f0179011f981e19d29f0fce95661b2fa1
+          BASE: d91cfe15cbd2e135b06951ac5d5086cff6c70f50
+          OUTCOME: ${{ steps.command.outcome }}
+          CODE: ${{ steps.command.outputs.reason_code }}
+          GO: ${{ steps.command.outputs.continue }}
+          SELECTED: ${{ steps.command.outputs.sha }}
+          EXACT: ${{ steps.command.outputs.sha_deployment }}
+          REF: ${{ steps.command.outputs.ref }}
+          FORK: ${{ steps.command.outputs.fork }}
+          SOURCE: ${{ steps.command.outputs.fork_full_name }}
+          REVIEW: ${{ steps.command.outputs.review_decision }}
+          RECORD: ${{ steps.command.outputs.deployment_id }}
+          NOOP: ${{ steps.command.outputs.noop }}
+        run: |
+          printf 'PR %s / %s / fork=%s / ref=%s / sha=%s / review=%s\n' "$PR" "$CODE" "$FORK" "$REF" "$SELECTED" "$REVIEW"
+          test -z "$RECORD"
+          if [[ "$PR" == 319 && "$CMD" != '.bd98-check main' ]]; then
+            [[ "$OUTCOME" == failure && "$CODE" == prechecks_failed && "$GO" != true && "$FORK" == true ]]
+            [[ -z "$EXACT" && -z "$SELECTED" && -z "$REF" ]]
+            if [[ "$CMD" == '.bd98-allow' ]]; then
+              [[ "$SOURCE" == birki-sandbox/actions-sandbox && "$REVIEW" == REVIEW_REQUIRED ]]
+            else
+              [[ -z "$SOURCE" && -z "$REVIEW" ]]
+            fi
+          else
+            [[ "$OUTCOME" == success && "$CODE" == noop_ready && "$GO" == true && "$NOOP" == true && "$FORK" == false ]]
+            case "$CMD" in
+              '.bd98-check main') [[ "$REF" == main && "$SELECTED" == "$GITHUB_SHA" && -z "$EXACT" ]] ;;
+              ".bd98-check $BASE") [[ "$REF" == "$BASE" && "$SELECTED" == "$BASE" && "$EXACT" == "$BASE" ]] ;;
+              '.bd98-check') [[ "$REF" == bd98-origin-fixture && "$SELECTED" == "$MARKER" && -z "$EXACT" ]] ;;
+              *) exit 1 ;;
+            esac
+          fi
