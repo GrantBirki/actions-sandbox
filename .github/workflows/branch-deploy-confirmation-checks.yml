@@ -1,0 +1,90 @@
+name: Branch Deploy confirmation checks
+run-name: Confirmation check / ${{ github.event.issue.number }} / ${{ github.event.comment.id }}
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+cache-mode: none
+
+jobs:
+  check:
+    if: >-
+      github.repository == 'GrantBirki/actions-sandbox' && github.run_attempt == '1' &&
+      github.event.issue.pull_request && github.event.issue.number == 322 &&
+      github.actor == 'GrantBirki' && github.event.comment.user.login == 'GrantBirki' &&
+      github.event.comment.author_association == 'OWNER' &&
+      contains(fromJSON('[".bd99-review",".bd99-control",".bd99-preview",".bd99-preview main",".bd99-stop",".bd99-skip",".bd99-confirm"]'), github.event.comment.body)
+    runs-on: ubuntu-latest
+    timeout-minutes: 7
+    permissions:
+      contents: write
+      deployments: write
+      pull-requests: write
+      checks: read
+      statuses: read
+    env:
+      MARKER: 389af98e67754f1ccf2c24eff3d692c272f12711
+
+    steps:
+      - name: Verify the disposable PR and approve only its marker when requested
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APPROVE: ${{ github.event.comment.body == '.bd99-review' }}
+        run: |
+          test "$(gh api "repos/$GITHUB_REPOSITORY/pulls/322" --jq .head.sha)" = "$MARKER"
+          if [[ "$APPROVE" == true ]]; then
+            gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/322/reviews" -f event=APPROVE \
+              -f commit_id="$MARKER" -f body='Temporary review for the disposable confirmation check.' --jq '{id,state,commit_id}'
+          fi
+
+      - name: Check deployment confirmation
+        if: github.event.comment.body != '.bd99-review'
+        id: check
+        continue-on-error: ${{ github.event.comment.body == '.bd99-stop' || github.event.comment.body == '.bd99-skip' }}
+        uses: GrantBirki/branch-deploy@d3f5955ffb52392bb91bed437dee2d00787a85e2
+        with:
+          trigger: ${{ github.event.comment.body == '.bd99-stop' && '.bd99-stop' || github.event.comment.body == '.bd99-skip' && '.bd99-skip' || '.bd99-confirm' }}
+          noop_trigger: ${{ github.event.comment.body == '.bd99-control' && '.bd99-control' || '.bd99-preview' }}
+          deployment_confirmation: ${{ github.event.comment.body != '.bd99-control' }}
+          deployment_confirmation_timeout: '240'
+          environment: bd99-review-d3f5955f
+          environment_targets: bd99-review-d3f5955f
+          production_environments: ''
+          checks: test1
+          skip_ci: ${{ github.event.comment.body == '.bd99-skip' && 'bd99-review-d3f5955f' || '' }}
+          update_branch: disabled
+          sticky_locks: 'false'
+          sticky_locks_for_noop: 'false'
+          deploy_message_path: ''
+
+      - name: Verify the result without running PR code
+        if: always() && github.event.comment.body != '.bd99-review'
+        env:
+          CMD: ${{ github.event.comment.body }}
+          OUTCOME: ${{ steps.check.outcome }}
+          CODE: ${{ steps.check.outputs.reason_code }}
+          GO: ${{ steps.check.outputs.continue }}
+          SELECTED: ${{ steps.check.outputs.sha }}
+          RECORD: ${{ steps.check.outputs.deployment_id }}
+          REVIEW: ${{ steps.check.outputs.review_decision }}
+          CI_STATE: ${{ steps.check.outputs.commit_status }}
+          NOOP: ${{ steps.check.outputs.noop }}
+        run: |
+          printf 'Result %s / %s / %s / %s / %s / %s\n' "$CMD" "$CODE" "$SELECTED" "$REVIEW" "$CI_STATE" "$RECORD"
+          if [[ "$CMD" == '.bd99-preview main' ]]; then
+            test "$SELECTED" = "$GITHUB_SHA"
+          else
+            test "$SELECTED" = "$MARKER"
+          fi
+          case "$CMD" in
+            .bd99-stop|.bd99-skip)
+              [[ "$OUTCOME" == failure && "$CODE" == prechecks_failed && "$REVIEW" == APPROVED && "$GO" != true && -z "$RECORD" ]]
+              if [[ "$CMD" == .bd99-skip ]]; then test "$CI_STATE" = skip_ci; else test "$CI_STATE" = SUCCESS; fi ;;
+            .bd99-confirm)
+              [[ "$OUTCOME" == success && "$CODE" == deployment_ready && "$REVIEW" == APPROVED && "$GO" == true && "$RECORD" =~ ^[0-9]+$ ]] ;;
+            .bd99-control|.bd99-preview|'.bd99-preview main')
+              [[ "$OUTCOME" == success && "$CODE" == noop_ready && "$GO" == true && "$NOOP" == true && -z "$RECORD" ]] ;;
+            *) exit 1 ;;
+          esac
